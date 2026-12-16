@@ -5,7 +5,7 @@ Captures the screen with FFmpeg, encodes H.264 with zero-latency settings and
 streams it over UDP to the phone. The phone also sends touch events back,
 which are injected as mouse input (optional, needs pyautogui).
 """
-import argparse, os, platform, re, socket, struct, subprocess, threading, time
+import argparse, os, platform, re, socket, struct, subprocess, sys, threading, time
 
 PORT = 5000
 PAYLOAD = 1200  # bytes per UDP packet (safe under Wi-Fi MTU)
@@ -20,6 +20,17 @@ def local_ip():
         return "127.0.0.1"
     finally:
         s.close()
+
+
+def ffmpeg_exe():
+    """Use ffmpeg placed next to the exe/script if present, else the one on PATH."""
+    base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) \
+        else os.path.dirname(os.path.abspath(__file__))
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        path = os.path.join(base, name)
+        if os.path.isfile(path):
+            return path
+    return "ffmpeg"
 
 
 def build_cmd(a):
@@ -48,7 +59,7 @@ def build_cmd(a):
         enc = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                "-profile:v", "baseline", "-g", gop]
 
-    return (["ffmpeg", "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"] + inp +
+    return ([ffmpeg_exe(), "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"] + inp +
             ["-vf", f"scale={a.width}:-2,format=yuv420p"] + enc +
             ["-b:v", br, "-maxrate", br, "-bufsize", buf,
              "-bsf:v", "dump_extra=freq=keyframe", "-f", "h264", "pipe:1"])
@@ -74,7 +85,11 @@ class Streamer(threading.Thread):
 
     def run(self):
         cmd = build_cmd(self.args)
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
+        try:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
+        except FileNotFoundError:
+            print("ERROR: ffmpeg not found. Put ffmpeg.exe next to this program or install FFmpeg.")
+            return
         buf, nal_id = b"", 0
         pat = re.compile(b"\x00\x00\x01")
         while not self.stop_evt.is_set():
