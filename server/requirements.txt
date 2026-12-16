@@ -1,1 +1,1 @@
-pyautogui
+# no dependencies (pyautogui only needed for the optional --touch)

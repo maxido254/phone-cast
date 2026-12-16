@@ -1,11 +1,12 @@
 package com.example.screencast
 
 import android.app.Activity
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
-import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -20,6 +21,7 @@ import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -30,6 +32,8 @@ class MainActivity : Activity() {
     private val queue = LinkedBlockingQueue<ByteArray>()
     private val sender = Executors.newSingleThreadExecutor()
     private var server: InetSocketAddress? = null
+    private val needKey = AtomicBoolean(true)   // wait for a clean keyframe (start, packet loss, backlog)
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,16 +68,6 @@ class MainActivity : Activity() {
         val sv = SurfaceView(this)
         sv.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-        sv.setOnTouchListener { v, e ->
-            val s = when (e.action) {
-                MotionEvent.ACTION_DOWN -> "d"
-                MotionEvent.ACTION_MOVE -> "m"
-                MotionEvent.ACTION_UP -> "u"
-                else -> null
-            }
-            if (s != null) send("T,${e.x / v.width},${e.y / v.height},$s")
-            true
-        }
         sv.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(h: SurfaceHolder) = begin(h, ip)
             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hh: Int) {}
@@ -96,6 +90,13 @@ class MainActivity : Activity() {
     private fun begin(holder: SurfaceHolder, ip: String) {
         running = true
         queue.clear()
+        needKey.set(true)
+        try {   // stop Wi-Fi power saving: big win for latency
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                       else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            wifiLock = wm.createWifiLock(mode, "phonecast").also { it.acquire() }
+        } catch (_: Exception) {}
         val sock = DatagramSocket().apply { receiveBufferSize = 1 shl 20; soTimeout = 1000 }
         socket = sock
         server = InetSocketAddress(ip, 5000)
@@ -125,6 +126,7 @@ class MainActivity : Activity() {
                     val out = ByteBuffer.allocate(arr.sumOf { it!!.size })
                     arr.forEach { out.put(it!!) }
                     queue.put(out.array())
+                    if (last >= 0 && id != last + 1) needKey.set(true)   // lost data: resync at next keyframe
                     last = id
                     parts.keys.removeAll { it <= last }   // drop stale partial frames
                 }
@@ -142,9 +144,12 @@ class MainActivity : Activity() {
             try {
                 while (running) {
                     val nal = queue.poll(5, TimeUnit.MILLISECONDS)
+                    if (queue.size > 8) needKey.set(true)   // falling behind: skip ahead to newest keyframe
                     if (nal != null && nal.size > 4) {
                         val type = nal[4].toInt() and 0x1f
-                        val i = c.dequeueInputBuffer(10000)
+                        val drop = needKey.get() && type != 5 && type != 7 && type != 8
+                        if (type == 5) needKey.set(false)
+                        val i = if (drop) -1 else c.dequeueInputBuffer(10000)
                         if (i >= 0) {
                             val b = c.getInputBuffer(i)!!
                             b.clear(); b.put(nal)
@@ -167,6 +172,8 @@ class MainActivity : Activity() {
 
     private fun stop() {
         running = false
+        try { wifiLock?.release() } catch (_: Exception) {}
+        wifiLock = null
         socket?.close()
         socket = null
     }

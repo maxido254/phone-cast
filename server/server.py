@@ -33,9 +33,14 @@ def ffmpeg_exe():
     return "ffmpeg"
 
 
-def build_cmd(a):
+def build_cmd(a, capture):
     osname = platform.system()
-    if osname == "Windows":
+    vf_pre = ""
+    if osname == "Windows" and capture == "ddagrab":
+        # GPU desktop duplication: lower CPU use, works with most games
+        inp = ["-f", "lavfi", "-i", f"ddagrab=output_idx={a.monitor}:framerate={a.fps}:draw_mouse=1"]
+        vf_pre = "hwdownload,format=bgra,"
+    elif osname == "Windows":
         inp = ["-f", "gdigrab", "-framerate", str(a.fps), "-draw_mouse", "1", "-i", "desktop"]
     elif osname == "Darwin":
         inp = ["-f", "avfoundation", "-framerate", str(a.fps), "-capture_cursor", "1",
@@ -43,7 +48,7 @@ def build_cmd(a):
     else:
         inp = ["-f", "x11grab", "-framerate", str(a.fps), "-i", os.environ.get("DISPLAY", ":0")]
 
-    gop = str(a.fps)
+    gop = str(max(a.fps // 2, 10))   # keyframe twice a second: fast recovery from packet loss
     br = f"{a.bitrate}k"
     buf = f"{max(a.bitrate // a.fps * 2, 50)}k"  # ~2 frames of buffer = low latency
     if a.encoder == "h264_nvenc":
@@ -60,7 +65,7 @@ def build_cmd(a):
                "-profile:v", "baseline", "-g", gop]
 
     return ([ffmpeg_exe(), "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay"] + inp +
-            ["-vf", f"scale={a.width}:-2,format=yuv420p"] + enc +
+            ["-vf", f"{vf_pre}scale={a.width}:-2,format=yuv420p"] + enc +
             ["-b:v", br, "-maxrate", br, "-bufsize", buf,
              "-bsf:v", "dump_extra=freq=keyframe", "-f", "h264", "pipe:1"])
 
@@ -84,18 +89,28 @@ class Streamer(threading.Thread):
                 return
 
     def run(self):
-        cmd = build_cmd(self.args)
+        captures = [self.args.capture] + (["gdigrab"] if self.args.capture != "gdigrab" else [])
+        for cap in captures:
+            if self.stop_evt.is_set() or self.run_once(cap):
+                break
+            print(f"Capture '{cap}' produced no video, trying the next method...")
+        self.stop()
+
+    def run_once(self, capture):
+        """Returns True if video was produced (so no fallback is needed)."""
+        cmd = build_cmd(self.args, capture)
         try:
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
         except FileNotFoundError:
             print("ERROR: ffmpeg not found. Put ffmpeg.exe next to this program or install FFmpeg.")
-            return
-        buf, nal_id = b"", 0
+            return True
+        buf, nal_id, got = b"", 0, False
         pat = re.compile(b"\x00\x00\x01")
         while not self.stop_evt.is_set():
             chunk = self.proc.stdout.read(65536)
             if not chunk:
                 break
+            got = True
             buf += chunk
             starts = [m.start() for m in pat.finditer(buf)]
             if len(starts) < 2:
@@ -104,7 +119,7 @@ class Streamer(threading.Thread):
                 self.send_nal(buf[a:b], nal_id)
                 nal_id += 1
             buf = buf[starts[-1]:]
-        self.stop()
+        return got
 
     def stop(self):
         self.stop_evt.set()
@@ -115,17 +130,21 @@ class Streamer(threading.Thread):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--fps", type=int, default=60)
-    p.add_argument("--width", type=int, default=1280, help="stream width (height keeps aspect)")
-    p.add_argument("--bitrate", type=int, default=8000, help="kbps")
+    p.add_argument("--width", type=int, default=960, help="stream width (height keeps aspect)")
+    p.add_argument("--bitrate", type=int, default=5000, help="kbps")
     p.add_argument("--encoder", default="libx264",
                    choices=["libx264", "h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox"],
                    help="use a hardware encoder if you have one (lower latency + CPU)")
+    p.add_argument("--capture", default="ddagrab", choices=["ddagrab", "gdigrab"],
+                   help="Windows capture: ddagrab (GPU, best for games) or gdigrab (fallback)")
+    p.add_argument("--monitor", type=int, default=0,
+                   help="which monitor to show (0 = main, 1 = second...), e.g. a virtual display")
     p.add_argument("--screen", default="1", help="macOS avfoundation screen index")
-    p.add_argument("--no-input", action="store_true", help="disable touch -> mouse control")
+    p.add_argument("--touch", action="store_true", help="(optional) let the phone control the mouse; off by default, phone is a display only")
     a = p.parse_args()
 
     pag = None
-    if not a.no_input:
+    if a.touch:
         try:
             import pyautogui
             pyautogui.PAUSE = 0
